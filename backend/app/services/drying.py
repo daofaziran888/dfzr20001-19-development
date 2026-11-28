@@ -14,6 +14,15 @@ class DryingService(BaseModuleService):
     ACTION_RULES = {"记录干燥": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
     NEGATIVE_ACTIONS = []
 
+    def validate_action(self, entry: dict[str, Any], action: str) -> tuple[bool, str | None]:
+        """复核未通过（或新缺陷仍待处置）的工序记录不允许继续以自己的名义确认。"""
+        if action == "记录干燥":
+            from app.services.pipeline import pipeline
+            ok, reason = pipeline.check_rework_pass(entry, self.MODULE, self.ENTITY)
+            if not ok:
+                return False, reason
+        return True, None
+
     def validate_entry(self, values: dict[str, Any]) -> list[str]:
         errors = []
         start_temp = store.parse_weight(values.get("起始温度", "0"))

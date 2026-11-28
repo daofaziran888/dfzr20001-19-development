@@ -9,6 +9,10 @@
         <button class="btn primary" data-testid="open-create" type="button" @click="openCreate">
           登记{{ meta.entity }}
         </button>
+        <button v-if="meta.key === 'defect'" class="btn" data-testid="open-resume" type="button"
+                @click="router.push({ name: 'resume' })">
+          复工筛选与回执
+        </button>
         <button class="btn" data-testid="export" type="button" @click="exportRows">
           导出{{ meta.name }}清单
         </button>
@@ -84,6 +88,15 @@
               @click="runAction(action, row)"
             >
               {{ action }}
+            </button>
+            <button
+              v-if="meta.key === 'defect' && row['批次号']"
+              class="link freeze-link"
+              type="button"
+              :data-testid="`freeze-${row.id}`"
+              @click="openFreezeDetail(row)"
+              title="查看该批次被冻结的工序记录">
+              冻结明细
             </button>
             <button
               v-if="row['批次号']"
@@ -272,6 +285,12 @@ async function viewBatchTrace(batchNo: string) {
   }
 }
 
+function openFreezeDetail(row: EntryRow) {
+  const batchNo = String(row['批次号'] || '')
+  if (!batchNo) return
+  void router.push({ name: 'resume', query: { batch: batchNo } })
+}
+
 function viewUpstream(row: EntryRow) {
   const upstreamModule = row['上游工序']
   const upstreamId = row['上游记录ID']
@@ -358,7 +377,7 @@ onMounted(reload)
   margin: 0 2px;
   padding-top: 8px;
 }
-.trace-link, .upstream-link {
+.trace-link, .upstream-link, .freeze-link {
   color: #27ae60 !important;
   margin-left: 6px;
   padding: 2px 6px;
@@ -367,6 +386,14 @@ onMounted(reload)
   border-radius: 3px;
   text-decoration: none;
   cursor: pointer;
+}
+.freeze-link {
+  color: #c2410c !important;
+  border-color: #c2410c;
+}
+.freeze-link:hover {
+  background: #c2410c;
+  color: white !important;
 }
 .trace-link:hover, .upstream-link:hover {
   background: #27ae60;

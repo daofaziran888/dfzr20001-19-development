@@ -113,3 +113,134 @@ export async function updateAuditReview(
   }
   return response.json()
 }
+
+// ── 复工筛选 / 复工回执 / 工序复工推进 ──
+
+export interface ResumeCandidate {
+  module: string
+  module_name: string
+  entry_id: number
+  batch_no: string
+  branch: string
+  branch_root: number
+  defect_id: number
+  defect_reason: string
+  recheck_conclusion: string
+  '登记编号'?: string
+  status: string
+}
+
+export interface ResumeScreening {
+  ok: boolean
+  batch_no: string
+  recheck_conclusion: string
+  candidates: ResumeCandidate[]
+  total: number
+  screened_defects: number[]
+}
+
+export interface ResumeApplication {
+  id: number
+  批次号: string
+  工序模块: string
+  工序名称: string
+  工序记录ID: number
+  缺陷记录ID: number
+  支路: string
+  申请人: string
+  复查结论: string
+  状态: string
+  已生成草稿ID?: number | null
+  复工回执ID?: number | null
+}
+
+export interface ResumeReceipt {
+  id: number
+  复工申请ID: number
+  批次号: string
+  工序模块: string
+  工序记录ID: number
+  缺陷记录ID: number
+  支路: string
+  状态: string
+  有效: boolean
+  已生成草稿: boolean
+  生成草稿ID: number | null
+  生成草稿模块?: string
+  失效原因?: string
+}
+
+export interface PendingDefect {
+  defect_id: number
+  缺陷类型?: string
+  发现节点?: string
+  status?: string
+  登记编号?: string
+}
+
+export interface ReceiptDetail {
+  ok: boolean
+  entry: ResumeReceipt
+  draft: Record<string, any> | null
+  pending_defects: PendingDefect[]
+}
+
+export function screenResume(
+  batchNo: string,
+  recheckConclusion = '',
+  requestId = ''
+): Promise<ResumeScreening> {
+  const params = new URLSearchParams()
+  if (batchNo) params.set('batch_no', batchNo)
+  if (recheckConclusion) params.set('recheck_conclusion', recheckConclusion)
+  if (requestId) params.set('request_id', requestId)
+  return fetchJson<ResumeScreening>(`${API}/resume-screening?${params.toString()}`)
+}
+
+export function applyResume(payload: {
+  batch_no: string
+  module: string
+  entry_id: number
+  defect_id: number
+  operator?: string
+  request_id?: string
+}): Promise<{ ok: boolean; message: string; entry: ResumeApplication }> {
+  return postJson(`${API}/resume-applications`, payload)
+}
+
+export function issueResumeReceipt(
+  resumeId: number,
+  payload: { operator?: string; request_id?: string } = {}
+): Promise<{ ok: boolean; message: string; entry: ResumeReceipt }> {
+  return postJson(`${API}/resume-applications/${resumeId}/receipt`, payload)
+}
+
+export function fetchResumeReceipt(receiptId: number): Promise<ReceiptDetail> {
+  return fetchJson<ReceiptDetail>(`${API}/resume-receipts/${receiptId}`)
+}
+
+export function advanceWithReceipt(
+  receiptId: number,
+  payload: { values?: Record<string, any>; operator?: string; request_id?: string } = {}
+): Promise<{ ok: boolean; message: string; entry: Record<string, any>; receipt: ResumeReceipt }> {
+  return postJson(`${API}/resume-receipts/${receiptId}/advance`, payload)
+}
+
+export function recordDefectRecheck(
+  defectId: number,
+  conclusion: string,
+  operator = ''
+): Promise<{ ok: boolean; message: string; entry: Record<string, any> }> {
+  return postJson(`${API}/defect/${defectId}/recheck`, { conclusion, operator })
+}
+
+async function postJson<T>(path: string, body: unknown): Promise<T> {
+  const response = await request(path, { method: 'POST', body: JSON.stringify(body) })
+  const payload = await response.json().catch(() => ({ ok: false, message: '接口返回无法解析' }))
+  if (!response.ok) {
+    throw new Error((payload as { message?: string; detail?: string }).detail
+      || (payload as { message?: string }).message
+      || `接口返回 ${response.status}`)
+  }
+  return payload as T
+}

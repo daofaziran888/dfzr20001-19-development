@@ -24,10 +24,35 @@ class Store:
         self._idempotency: dict[str, dict[str, Any]] = {}
         # 冻结标记：被不合格处置关联的记录 id -> True
         self._frozen: dict[tuple[str, int], str] = {}
+        # 冻结来源：记录 -> {缺陷记录ID: 原因}，用于区分同一批次不同缺陷造成的冻结。
+        # 复工时只解除当前申请关联缺陷的来源，其他缺陷造成的冻结仍然保留。
+        self._freeze_sources: dict[tuple[str, int], dict[int, str]] = {}
+        # 冻结记录所属支路：记录 -> 支路标识
+        self._freeze_branch: dict[tuple[str, int], str] = {}
+        # 缺陷待处置占位：缺陷记录ID -> {"batch_no","branch","module","entry_id"}
+        # 缺陷刚登记（草稿/待确认）尚未处置完毕时，即使还没走关闭缺陷，也要拦住旧的复工放行。
+        self._defect_blocks: dict[int, dict[str, Any]] = {}
         # 初始化建种子血缘索引
         self._build_lineage_from_seed()
+        # 复工申请与复工回执是新增模块，种子文件里允许缺省。
+        self._tables.setdefault("resume", [])
+        self._tables.setdefault("resume_receipt", [])
 
     # ── 表操作 ──
+
+    def reset(self) -> None:
+        """把仓库恢复到种子状态（测试与本地重放用）。"""
+        self._tables = {name: [dict(row) for row in rows] for name, rows in SEED_ROWS.items()}
+        self._tables.setdefault("resume", [])
+        self._tables.setdefault("resume_receipt", [])
+        self._lineage = {}
+        self._events = []
+        self._idempotency = {}
+        self._frozen = {}
+        self._freeze_sources = {}
+        self._freeze_branch = {}
+        self._defect_blocks = {}
+        self._build_lineage_from_seed()
 
     def module_names(self) -> list[str]:
         return sorted(self._tables)
@@ -109,6 +134,92 @@ class Store:
         """返回批次血缘链中所有原始记录引用（不含当前数据副本）。"""
         return [dict(e) for e in self._lineage.get(batch_no, [])]
 
+    def get_branch_of(self, batch_no: str, module: str, entry_id: int) -> str:
+        """返回某条记录在批次血缘中的独立支路标识。
+
+        沿“上游记录ID”向上回溯：只要父记录在本批次里只有这一个下游，就继续向上；
+        一旦遇到父记录分出了多条下游（分流点），就把分出去的那条记录当作支路标识。
+        这样同一批茶不同工位/不同支路上的记录不会互相冒用放行结果。
+        """
+        lineage = self._lineage.get(batch_no, [])
+        entries = [(e["module"], int(e["entry_id"])) for e in lineage]
+        ids = set(entries)
+        cur = (module, int(entry_id))
+        branch = cur
+        seen = set()
+        while cur not in seen:
+            seen.add(cur)
+            row = self.find(*cur)
+            if row is None:
+                break
+            up_module = row.get("上游工序")
+            up_id = row.get("上游记录ID")
+            if not up_module or up_id is None or (up_module, int(up_id)) not in ids:
+                break
+            parent = (up_module, int(up_id))
+            children = self.get_children_of(batch_no, *parent)
+            other_children = [c for c in children if c != cur]
+            if other_children:
+                # 父记录在本批次分出了多条下游：当前这条记录就是支路入口。
+                return f"{cur[0]}/{cur[1]}"
+            cur = parent
+            branch = cur
+        return f"{branch[0]}/{branch[1]}"
+
+    def get_children_of(self, batch_no: str, module: str, entry_id: int) -> list[tuple[str, int]]:
+        """返回批次血缘中直接以指定记录为上游的记录引用。"""
+        children = []
+        for entry in self._lineage.get(batch_no, []):
+            row = self.find(entry["module"], entry["entry_id"])
+            if row is None:
+                continue
+            if row.get("上游工序") == module and row.get("上游记录ID") is not None \
+                    and int(row["上游记录ID"]) == int(entry_id):
+                children.append((entry["module"], int(entry["entry_id"])))
+        return children
+
+    def get_descendants_of(self, batch_no: str, module: str, entry_id: int) -> list[dict[str, Any]]:
+        """返回批次血缘中位于指定记录下游（含自身）的所有记录引用。"""
+        lineage = self._lineage.get(batch_no, [])
+        target = (module, int(entry_id))
+
+        def parent(entry: dict[str, Any]) -> tuple[str, int] | None:
+            row = self.find(entry["module"], entry["entry_id"])
+            if row is None:
+                return None
+            up_module = row.get("上游工序")
+            up_id = row.get("上游记录ID")
+            if up_module and up_id is not None:
+                return (up_module, int(up_id))
+            return None
+
+        def is_descendant(entry: dict[str, Any]) -> bool:
+            seen = set()
+            cur = (entry["module"], int(entry["entry_id"]))
+            while cur is not None and cur not in seen:
+                if cur == target:
+                    return True
+                seen.add(cur)
+                up = parent({"module": cur[0], "entry_id": cur[1]})
+                cur = up
+            return False
+
+        return [dict(e) for e in lineage if is_descendant(e)]
+
+    def filter_branch(self, batch_no: str, nodes: list[dict[str, Any]],
+                      module: str, entry_id: int, include_upstream: bool = False) -> list[dict[str, Any]]:
+        """从血缘节点中筛出属于指定记录所在支路的节点。"""
+        branch = self.get_branch_of(batch_no, module, entry_id)
+        result = []
+        for node in nodes:
+            node_branch = self.get_branch_of(batch_no, node["module"], node["entry_id"])
+            if node_branch == branch:
+                result.append(node)
+            elif include_upstream and (node["module"], int(node["entry_id"])) == (
+                    *branch.split("/")[:1], int(branch.split("/")[1])):
+                result.append(node)
+        return result
+
     # ── 幂等 ──
 
     def check_idempotent(self, request_id: str) -> dict[str, Any] | None:
@@ -133,6 +244,89 @@ class Store:
 
     def get_frozen_reason(self, module: str, entry_id: int) -> str | None:
         return self._frozen.get((module, entry_id))
+
+    def get_freeze_sources(self, module: str, entry_id: int) -> dict[int, str]:
+        """返回某条记录当前所有冻结来源 {缺陷记录ID: 原因}。"""
+        return dict(self._freeze_sources.get((module, entry_id), {}))
+
+    def get_freezing_defect_ids(self, module: str, entry_id: int) -> list[int]:
+        return sorted(self._freeze_sources.get((module, entry_id), {}).keys())
+
+    def set_freeze_branch(self, module: str, entry_id: int, branch: str) -> None:
+        self._freeze_branch[(module, entry_id)] = branch
+
+    def get_freeze_branch(self, module: str, entry_id: int) -> str | None:
+        return self._freeze_branch.get((module, entry_id))
+
+    def add_freeze_source(self, module: str, entry_id: int, defect_id: int, reason: str,
+                          branch: str = "") -> bool:
+        """登记一条冻结来源；多个缺陷同时冻结同一记录时来源会累加。"""
+        row = self.find(module, entry_id)
+        if row is None:
+            return False
+        sources = self._freeze_sources.setdefault((module, entry_id), {})
+        sources[int(defect_id)] = reason
+        self._frozen[(module, entry_id)] = "；".join(
+            f"不合格处置#{did}: {why}" for did, why in sorted(sources.items())
+        )
+        row["frozen"] = True
+        row["freeze_reason"] = self._frozen[(module, entry_id)]
+        row["freeze_defect_ids"] = sorted(sources.keys())
+        if branch:
+            self._freeze_branch[(module, entry_id)] = branch
+        return True
+
+    def remove_freeze_source(self, module: str, entry_id: int, defect_id: int) -> bool:
+        """解除某一条缺陷来源造成的冻结；还有其他来源时记录保持冻结。"""
+        sources = self._freeze_sources.get((module, entry_id), {})
+        sources.pop(int(defect_id), None)
+        row = self.find(module, entry_id)
+        if not sources:
+            self._frozen.pop((module, entry_id), None)
+            self._freeze_branch.pop((module, entry_id), None)
+            if row is not None:
+                row["frozen"] = False
+                row.pop("freeze_reason", None)
+                row.pop("freeze_defect_ids", None)
+            return True
+        self._frozen[(module, entry_id)] = "；".join(
+            f"不合格处置#{did}: {why}" for did, why in sorted(sources.items())
+        )
+        if row is not None:
+            row["frozen"] = True
+            row["freeze_reason"] = self._frozen[(module, entry_id)]
+            row["freeze_defect_ids"] = sorted(sources.keys())
+        return False
+
+    def add_defect_block(self, defect_id: int, *, batch_no: str, branch: str,
+                         module: str, entry_id: int) -> None:
+        """登记一个“待处置缺陷”的门禁占位。"""
+        self._defect_blocks[int(defect_id)] = {
+            "batch_no": batch_no, "branch": branch, "module": module, "entry_id": entry_id,
+        }
+
+    def remove_defect_block(self, defect_id: int) -> None:
+        self._defect_blocks.pop(int(defect_id), None)
+
+    def pending_defect_blocks(self) -> list[dict[str, Any]]:
+        """返回仍在待处置的缺陷占位；已处置完毕或已撤回的缺陷不再挡住复工放行。"""
+        result = []
+        for defect_id, block in self._defect_blocks.items():
+            row = self.find("defect", int(defect_id))
+            if row is not None and row.get("status") in ("已确认", "已撤回"):
+                continue
+            result.append({"defect_id": defect_id, **block})
+        return result
+
+    def get_defect_block_for(self, module: str, entry_id: int, defect_id: int | None = None) -> dict[str, Any] | None:
+        for defect_id_key, block in self._defect_blocks.items():
+            row = self.find("defect", int(defect_id_key))
+            if row is not None and row.get("status") in ("已确认", "已撤回"):
+                continue
+            if block["module"] == module and int(block["entry_id"]) == int(entry_id):
+                if defect_id is None or defect_id_key == int(defect_id):
+                    return {"defect_id": defect_id_key, **block}
+        return None
 
     # ── 重量/损耗计算辅助 ──
 

@@ -73,8 +73,8 @@ class BaseModuleService:
                         "process_entry_id", "packing_id", "packing_name", "defect_ids",
                         "shipment_id", "shipment_no", "upstream_module", "upstream_id",
                         "fermentation_warning", "moisture_warning", "linked_defects",
-                        "audit_ref", "上游工序", "上游记录ID", "批次号", "登记编号",
-                        "序号"]
+                        "audit_ref", "复查结论", "上游工序", "上游记录ID", "批次号", "登记编号",
+                        "序号", "复工申请ID", "复工回执ID"]
         for ef in extra_fields:
             if ef in values:
                 entry[ef] = values[ef]
@@ -85,6 +85,8 @@ class BaseModuleService:
         rows.append(entry)
 
         store.log_event(self.MODULE, entry["id"], "create", {"module": self.MODULE})
+        # 登记成功后的联动钩子：缺陷登记要立即占住工序节点（见 DefectService.after_create）。
+        self.after_create(entry, values)
         return entry, []
 
     def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
@@ -105,6 +107,11 @@ class BaseModuleService:
         current = entry.get("status", "")
         if current == "已确认" and action not in ("提交确认",):
             return None, f"{self.ENTITY}已确认，不允许{action}"
+
+        # 业务动作前置校验（子类按需重写，返回 (是否通过, 拒绝原因)）
+        allowed, reason = self.validate_action(entry, action)
+        if not allowed:
+            return None, reason or f"{self.ENTITY}当前不满足{action}条件"
 
         # 幂等：已处于目标状态则跳过
         if current == target:
@@ -151,6 +158,14 @@ class BaseModuleService:
     def validate_entry(self, values: dict[str, Any]) -> list[str]:
         """登记时自定义校验，返回错误信息列表。"""
         return []
+
+    def after_create(self, entry: dict[str, Any], values: dict[str, Any]) -> None:
+        """登记成功后的联动处理（子类按需重写）。"""
+        return None
+
+    def validate_action(self, entry: dict[str, Any], action: str) -> tuple[bool, str | None]:
+        """动作前置校验（子类按需重写）。"""
+        return True, None
 
     def on_confirm(self, entry: dict[str, Any], action: str) -> tuple[bool, str | None]:
         """确认操作前置处理，返回 (通过, 拒绝原因)。"""
